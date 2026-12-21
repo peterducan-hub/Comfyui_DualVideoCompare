@@ -7,7 +7,9 @@ Fast MP4 encoding matching VHS performance:
 """
 
 import os
+import json
 import hashlib
+import shutil
 import subprocess
 import threading
 import wave
@@ -17,10 +19,72 @@ import folder_paths
 
 output_dir = folder_paths.get_output_directory()
 
+
+def _ffmpeg_suitability(path):
+    """Score an ffmpeg binary the same way Video Helper Suite does."""
+    try:
+        version = subprocess.run([path, "-version"], check=True,
+                                 capture_output=True).stdout.decode("utf-8", "backslashreplace")
+    except Exception:
+        return 0
+    score = 0
+    simple_criterion = [("libvpx", 20), ("264", 10), ("265", 3),
+                        ("svtav1", 5), ("libopus", 1)]
+    for criterion in simple_criterion:
+        if version.find(criterion[0]) >= 0:
+            score += criterion[1]
+    copyright_index = version.find("2000-2")
+    if copyright_index >= 0:
+        copyright_year = version[copyright_index + 6:copyright_index + 9]
+        if copyright_year.isnumeric():
+            score += int(copyright_year)
+    return score
+
+
+def _resolve_ffmpeg():
+    """Resolve ffmpeg the way comfyui-videohelpersuite does."""
+    if "VHS_FORCE_FFMPEG_PATH" in os.environ:
+        return os.environ.get("VHS_FORCE_FFMPEG_PATH")
+
+    ffmpeg_paths = []
+    imageio_ffmpeg_path = None
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        imageio_ffmpeg_path = get_ffmpeg_exe()
+        if imageio_ffmpeg_path:
+            ffmpeg_paths.append(imageio_ffmpeg_path)
+    except Exception:
+        if "VHS_USE_IMAGEIO_FFMPEG" in os.environ:
+            raise
+        print("[DualVideoPreview] Failed to import imageio_ffmpeg")
+
+    if "VHS_USE_IMAGEIO_FFMPEG" in os.environ:
+        return imageio_ffmpeg_path
+
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg is not None:
+        ffmpeg_paths.append(system_ffmpeg)
+    if os.path.isfile("ffmpeg"):
+        ffmpeg_paths.append(os.path.abspath("ffmpeg"))
+    if os.path.isfile("ffmpeg.exe"):
+        ffmpeg_paths.append(os.path.abspath("ffmpeg.exe"))
+    if len(ffmpeg_paths) == 0:
+        print("[DualVideoPreview] No valid ffmpeg found.")
+        return None
+    if len(ffmpeg_paths) == 1:
+        return ffmpeg_paths[0]
+    return max(ffmpeg_paths, key=_ffmpeg_suitability)
+
+
+FFMPEG_PATH = _resolve_ffmpeg()
+
+
 # Check codec availability once at import time
 def _available_codecs():
+    if not FFMPEG_PATH:
+        return ""
     try:
-        r = subprocess.run(["ffmpeg", "-encoders", "-v", "quiet"],
+        r = subprocess.run([FFMPEG_PATH, "-encoders", "-v", "quiet"],
                            capture_output=True, text=True)
         return r.stdout
     except FileNotFoundError:
@@ -30,6 +94,72 @@ _CODEC_LIST = _available_codecs()
 HAS_H264_NVENC = "h264_nvenc" in _CODEC_LIST
 HAS_H264_AMF = "h264_amf" in _CODEC_LIST
 HAS_H264_QSV = "h264_qsv" in _CODEC_LIST
+
+
+def _parse_fps_fraction(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text in ("0/0", "N/A"):
+        return None
+    try:
+        if "/" in text:
+            num, den = text.split("/", 1)
+            den_f = float(den)
+            if den_f == 0:
+                return None
+            fps = float(num) / den_f
+        else:
+            fps = float(text)
+    except (TypeError, ValueError):
+        return None
+    if fps > 0 and fps < 1000:
+        return fps
+    return None
+
+
+def _probe_video_fps(path):
+    """Read the container frame rate of an existing video file. None if unknown."""
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+        "-of", "json", path,
+    ]
+    popen_args = {"capture_output": True, "text": True, "timeout": 10}
+    if os.name == "nt":
+        popen_args["creationflags"] = 0x08000000
+    try:
+        result = subprocess.run(cmd, **popen_args)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0 or not result.stdout:
+        return None
+    try:
+        streams = json.loads(result.stdout).get("streams") or []
+    except json.JSONDecodeError:
+        return None
+    if not streams:
+        return None
+    stream = streams[0]
+    return (
+        _parse_fps_fraction(stream.get("avg_frame_rate"))
+        or _parse_fps_fraction(stream.get("r_frame_rate"))
+    )
+
+
+def _side_fps(side_fps, legacy_fps):
+    """Use fps_1 / fps_2 when set. 0 or missing falls back to the legacy fps widget."""
+    try:
+        side = float(side_fps) if side_fps is not None else 0.0
+    except (TypeError, ValueError):
+        side = 0.0
+    if side > 0:
+        return side
+    try:
+        legacy = float(legacy_fps) if legacy_fps is not None else 24.0
+    except (TypeError, ValueError):
+        legacy = 24.0
+    return legacy if legacy > 0 else 24.0
 
 
 def _send_progress(node_id, slot, value, max_value, text):
@@ -129,13 +259,15 @@ def _frames_to_mp4(frames_tensor, fps: float, audio_dict=None, uid_extra: str = 
             encoders.append(("h264_qsv", ["-preset", "medium", "-global_quality", "19", "-look_ahead", "1"]))
         if not encoders:
             raise RuntimeError("[DualVideoPreview] No GPU video encoder found (NVENC, AMF or QSV required)")
+        if not FFMPEG_PATH:
+            raise RuntimeError("[DualVideoPreview] ffmpeg not found")
 
         last_error = ""
         for vcodec, codec_args in encoders:
             encoder_label = f"GPU {vcodec}"
             _send_progress(node_id, slot, 0, B, f"Video {slot}: encoding with {encoder_label}")
             cmd = [
-                "ffmpeg", "-y", "-loglevel", "error",
+                FFMPEG_PATH, "-y", "-loglevel", "error",
                 "-f", "rawvideo", "-pix_fmt", pixel_formats[C],
                 "-s:v", f"{W_enc}x{H_enc}", "-r", str(fps), "-i", "-",
             ]
@@ -196,9 +328,11 @@ class DualVideoPreview:
                 "audio_2":  ("AUDIO",  {"tooltip": "Audio track for video 2"}),
                 "label_1":  ("STRING", {"default": "Before"}),
                 "label_2":  ("STRING", {"default": "After"}),
-                "fps":      ("FLOAT",  {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.5}),
+                "fps":      ("FLOAT",  {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.5, "tooltip": "Legacy shared frame rate. Used only when fps_1 or fps_2 is 0, so older workflows still load."}),
                 "preview_size": ("INT", {"default": 1280, "min": 256, "max": 3840, "step": 64, "tooltip": "Maximum preview dimension. Lower values improve playback performance."}),
                 "loop":     ("BOOLEAN",{"default": True}),
+                "fps_1":    ("FLOAT",  {"default": 24.0, "min": 0.0, "max": 120.0, "step": 0.5, "tooltip": "Frame rate for frames_1. 0 uses the legacy fps widget. Ignored for path-only video_1."}),
+                "fps_2":    ("FLOAT",  {"default": 24.0, "min": 0.0, "max": 120.0, "step": 0.5, "tooltip": "Frame rate for frames_2. 0 uses the legacy fps widget. Ignored for path-only video_2."}),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
@@ -209,43 +343,51 @@ class DualVideoPreview:
     FUNCTION = "preview_videos"
     OUTPUT_NODE = True
     CATEGORY = "image/video"
-    DESCRIPTION = "Preview two videos with a drag-to-compare slider. Encodes frames as GPU-accelerated H.264 MP4 with optional audio."
+    DESCRIPTION = "Preview two videos with a drag-to-compare slider. Encodes each frame batch at its own fps as GPU-accelerated H.264 MP4 with optional audio."
 
     def _resolve(self, path, frames, audio, label, slot, fps, preview_size, unique_id):
         if frames is not None:
             filename = _frames_to_mp4(frames, fps, audio_dict=audio, uid_extra=label + str(slot), node_id=unique_id, slot=slot, preview_size=preview_size)
             return {"filename": filename, "subfolder": "", "type": "output",
-                    "slot": slot, "label": label}
+                    "slot": slot, "label": label, "fps": float(fps)}
 
         if path and os.path.isfile(path):
             _send_progress(unique_id, slot, 1, 1, f"Video {slot}: ready")
+            probed = _probe_video_fps(path)
             abs_out  = os.path.abspath(output_dir)
             abs_path = os.path.abspath(path)
             if abs_path.startswith(abs_out):
                 rel = os.path.relpath(abs_path, abs_out)
-                return {"filename": os.path.basename(rel),
-                        "subfolder": os.path.dirname(rel),
-                        "type": "output", "slot": slot, "label": label}
-            return {"filename": os.path.basename(path), "subfolder": "",
-                    "type": "output", "slot": slot, "label": label}
+                result = {"filename": os.path.basename(rel),
+                          "subfolder": os.path.dirname(rel),
+                          "type": "output", "slot": slot, "label": label}
+            else:
+                result = {"filename": os.path.basename(path), "subfolder": "",
+                          "type": "output", "slot": slot, "label": label}
+            if probed:
+                result["fps"] = float(probed)
+            return result
 
         return None
 
     def preview_videos(self, video_1="", video_2="", frames_1=None, frames_2=None,
                        audio_1=None, audio_2=None,
-                       label_1="Before", label_2="After", fps=24.0, preview_size=1280, loop=True, unique_id=None):
+                       label_1="Before", label_2="After", fps=24.0, preview_size=1280, loop=True,
+                       fps_1=24.0, fps_2=24.0, unique_id=None):
         results = []
         v1_result, v2_result = [None], [None]
         errors = []
+        rate_1 = _side_fps(fps_1, fps)
+        rate_2 = _side_fps(fps_2, fps)
 
         def enc1():
             try:
-                v1_result[0] = self._resolve(video_1, frames_1, audio_1, label_1, 1, fps, preview_size, unique_id)
+                v1_result[0] = self._resolve(video_1, frames_1, audio_1, label_1, 1, rate_1, preview_size, unique_id)
             except Exception as e:
                 errors.append(e)
         def enc2():
             try:
-                v2_result[0] = self._resolve(video_2, frames_2, audio_2, label_2, 2, fps, preview_size, unique_id)
+                v2_result[0] = self._resolve(video_2, frames_2, audio_2, label_2, 2, rate_2, preview_size, unique_id)
             except Exception as e:
                 errors.append(e)
 
